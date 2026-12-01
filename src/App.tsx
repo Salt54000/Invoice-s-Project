@@ -12,9 +12,13 @@ import type {
 import { useInvoices } from './hooks/useInvoices'
 import { useClients } from './hooks/useClients'
 import { useQuotes } from './hooks/useQuotes'
+import { useOrganizationMembers } from './hooks/useOrganizationMembers'
 import { useOrganizations } from './hooks/useOrganizations'
 import { useOrganizationLogo } from './hooks/useOrganizationLogo'
 import { useCompanyInfo } from './hooks/useCompanyInfo'
+import { useAccountants } from './hooks/useAccountants'
+import { useOrganizationInvitations } from './hooks/useOrganizationInvitations'
+import { useAccountingInvitationsForAccess } from './hooks/useAccountingInvitationsForAccess'
 import type { User } from '@supabase/supabase-js'
 import {
   ArrowDownRight,
@@ -82,13 +86,14 @@ type AuthStatus =
   | 'configuration-missing'
   | 'verification-error'
 
+
 const navigation = [
   { label: 'Vue d’ensemble', icon: LayoutDashboard },
   { label: 'Factures', icon: FileText },
   { label: 'Devis', icon: FileText },
   { label: 'Clients', icon: Users },
+  { label: 'Gestion des accès', icon: Building2 },
 ]
-
 const formatCurrency = (amount: number) =>
   new Intl.NumberFormat('fr-FR', {
     style: 'currency',
@@ -134,20 +139,42 @@ try {
       data?.message ?? "Invitation envoyée."
     )
     setAccountantEmail('')
+    refreshAccountingInvitations()
   } catch (error) {
-    console.error(error)
-    setInvitationMessage("L'envoi de l'invitation a échoué.")
-  } finally {
+  console.error("Erreur détaillée invitation :", error)
+
+  if (error && typeof error === 'object' && 'context' in error) {
+    const context = (error as { context?: Response }).context
+
+    if (context) {
+      console.error(
+        "Réponse de smooth-processor :",
+        await context.text()
+      )
+    }
+  }
+
+  setInvitationMessage("L'envoi de l'invitation a échoué. Consulte la console.")
+}finally {
     setIsSendingInvitation(false)
   }
 }
-  const [invitationToken, setInvitationToken] = useState<string | null>(null)
-  useEffect(() => {
-  const params = new URLSearchParams(window.location.search)
-  const token = params.get('accept-accounting-invitation')
+ 
+const [invitationToken, setInvitationToken] = useState<string | null>(null)
+const [organizationInvitationToken, setOrganizationInvitationToken] = useState<string | null>(null)
 
-  if (token) {
-    setInvitationToken(token)
+useEffect(() => {
+  const params = new URLSearchParams(window.location.search)
+
+  const accountingToken = params.get('accept-accounting-invitation')
+  const organizationToken = params.get('accept-organization-invitation')
+
+  if (accountingToken) {
+    setInvitationToken(accountingToken)
+  }
+
+  if (organizationToken) {
+    setOrganizationInvitationToken(organizationToken)
   }
 }, [])
 
@@ -206,6 +233,61 @@ const [isCreatingQuote, setIsCreatingQuote] = useState(false)
 
   void acceptInvitation()
 }, [user, invitationToken])
+
+useEffect(() => {
+  if (!user || !organizationInvitationToken) return
+
+  const acceptOrganizationInvitation = async () => {
+    if (!supabase) {
+      setAuthMessage("Connexion à Supabase indisponible.")
+      return
+    }
+
+    try {
+      const digest = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(organizationInvitationToken)
+      )
+
+      const tokenHash = Array.from(new Uint8Array(digest))
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('')
+
+      const { data, error } = await supabase.rpc(
+        'accept_organization_invitation',
+        { p_token_hash: tokenHash }
+      )
+
+      if (error) throw error
+
+      setAuthMessage(
+        "Invitation acceptée ! Tu as rejoint l'entreprise."
+      )
+      setOrganizationInvitationToken(null)
+      setOrganizationRefresh((current) => current + 1)
+      const url = new URL(window.location.href)
+      url.searchParams.delete('accept-organization-invitation')
+      window.history.replaceState({}, '', url.toString())
+
+      console.info('Entreprise rejointe :', data)
+    } catch (error) {
+      console.error('Erreur acceptation invitation :', error)
+      setAuthMessage(
+        error instanceof Error
+          ? error.message
+          : "Impossible de traiter l'invitation."
+      )
+      setOrganizationInvitationToken(null)
+
+      const url = new URL(window.location.href)
+      url.searchParams.delete('accept-organization-invitation')
+      window.history.replaceState({}, '', url.toString())
+    }
+  }
+
+  void acceptOrganizationInvitation()
+}, [user, organizationInvitationToken])
+
   const [authCheckAttempt, setAuthCheckAttempt] = useState(0)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -220,7 +302,87 @@ const [companyPostalCode, setCompanyPostalCode] = useState('')
 const [companyCity, setCompanyCity] = useState('')
 const [companyCountry, setCompanyCountry] = useState('France')
     const [organizationRefresh, setOrganizationRefresh] = useState(0)
-  const {
+    const [invitationEmail, setInvitationEmail] = useState('')
+const [invitationRole, setInvitationRole] = useState<'admin' | 'member'>('member')
+const [invitationError, setInvitationError] = useState('')
+
+
+const handleSendOrganizationInvitation = async () => {
+  if (!supabase || !activeOrganizationId) {
+    setInvitationError("Entreprise ou connexion Supabase indisponible.")
+    return
+  }
+
+  setIsSendingInvitation(true)
+  setInvitationError('')
+  setInvitationMessage('')
+
+  try {
+    const { data, error } = await supabase.functions.invoke(
+      'invite-organization-member',
+      {
+        body: {
+          organization_id: activeOrganizationId,
+          email: invitationEmail.trim(),
+          role: invitationRole,
+        },
+      }
+    )
+
+    if (error) throw error
+    if (data?.error) throw new Error(data.error)
+
+    setInvitationMessage("Invitation envoyée par e-mail.")
+    setInvitationEmail('')
+    refreshMembers()
+    refreshInvitations()
+  } catch (error) {
+    console.error("Erreur d'invitation :", error)
+    setInvitationError(
+      error instanceof Error
+        ? error.message
+        : "Impossible d'envoyer l'invitation."
+    )
+  } finally {
+    setIsSendingInvitation(false)
+  }
+}
+
+const handleRevokeOrganizationInvitation = async (
+  invitationId: string
+) => {
+  if (!supabase) return
+
+  setInvitationError('')
+  setInvitationMessage('')
+
+  try {
+    const { data, error } = await supabase.rpc(
+      'revoke_organization_invitation',
+      { p_invitation_id: invitationId }
+    )
+
+    if (error) throw error
+
+    if (data) {
+      setInvitationMessage('Invitation révoquée.')
+      refreshInvitations()
+    } else {
+      setInvitationError(
+        "Cette invitation n'a pas pu être révoquée."
+      )
+    }
+  } catch (error) {
+    console.error('Erreur révocation invitation :', error)
+    setInvitationError(
+      error instanceof Error
+        ? error.message
+        : "Impossible de révoquer l'invitation."
+    )
+  }
+}
+   
+const {
   organizations,
   setOrganizations,
   activeOrganizationId,
@@ -232,6 +394,17 @@ const [companyCountry, setCompanyCountry] = useState('France')
   isAuthenticated: authStatus === 'authenticated',
   userId: user?.id,
   organizationRefresh,
+})
+
+const {
+  accountants,
+  isLoadingAccountants,
+  accountantsError,
+  refreshAccountants,
+   revokeAccountant,
+  isRevokingAccountant,
+} = useAccountants({
+  activeOrganizationId,
 })
 const {
   handleLogoUpload,
@@ -269,6 +442,34 @@ const {
 const activeOrganizationRole = organizations.find(
   (org) => org.id === activeOrganizationId
 )?.role
+const {
+  members,
+  isLoadingMembers,
+  membersError,
+  refreshMembers,
+} = useOrganizationMembers({
+  activeOrganizationId,
+})
+const {
+  invitations,
+  isLoadingInvitations,
+  invitationsError,
+  refreshInvitations,
+} = useOrganizationInvitations({
+  activeOrganizationId,
+})
+const {
+  accountingInvitations,
+  isLoadingAccountingInvitations,
+  accountingInvitationsError,
+  refreshAccountingInvitations,
+} = useAccountingInvitationsForAccess({
+  activeOrganizationId,
+})
+console.log('Entreprise active :', activeOrganizationId)
+console.log('Invitations comptables :', accountingInvitations)
+console.log('Chargement :', isLoadingAccountingInvitations)
+console.log('Erreur :', accountingInvitationsError)
   const [isWorkspaceMenuOpen, setIsWorkspaceMenuOpen] = useState(false)
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
   const [isCreateOrganizationOpen, setIsCreateOrganizationOpen] = useState(false)
@@ -1956,29 +2157,31 @@ console.error('Erreur Supabase connexion :', error)
                 </button>
               ))}
 
-              <button
-                type="button"
-                onClick={() => {
-                  setIsWorkspaceMenuOpen(false)
-                  setOrganizationError(null)
-                  setIsCreateOrganizationOpen(true)
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  width: '100%',
-                  padding: 10,
-                  marginTop: 6,
-                  border: 0,
-                  borderTop: '1px solid #e5e7eb',
-                  background: 'white',
-                  cursor: 'pointer',
-                  textAlign: 'left',
-                }}
-              >
-                <Plus size={16} /> Ajouter une entreprise
-              </button>
+{activeOrganizationRole !== 'accountant' && (
+  <button
+    type="button"
+    onClick={() => {
+      setIsWorkspaceMenuOpen(false)
+      setOrganizationError(null)
+      setIsCreateOrganizationOpen(true)
+    }}
+    style={{
+      display: 'flex',
+      alignItems: 'center',
+      gap: 8,
+      width: '100%',
+      padding: 10,
+      marginTop: 6,
+      border: 0,
+      borderTop: '1px solid #e5e7eb',
+      background: 'white',
+      cursor: 'pointer',
+      textAlign: 'left',
+    }}
+  >
+    <Plus size={16} /> Ajouter une entreprise
+  </button>
+)}
             </div>
           )}
         </div>
@@ -1986,10 +2189,14 @@ console.error('Erreur Supabase connexion :', error)
         {organizationError && (
           <p role="alert" style={{ fontSize: 12, color: '#b91c1c' }}>{organizationError}</p>
         )}
-
         <nav className="navigation" aria-label="Navigation principale">
           <span className="nav-heading">MENU</span>
-          {navigation.map(({ label, icon: Icon }) => (
+          {navigation
+  .filter(({ label }) =>
+    label !== 'Gestion des accès' ||
+    activeOrganizationRole !== 'accountant'
+  )
+  .map(({ label, icon: Icon }) => (
             <button
               className={`nav-link ${activePage === label ? 'active' : ''}`}
               key={label}
@@ -2014,15 +2221,17 @@ console.error('Erreur Supabase connexion :', error)
   <span>Paramètres</span>
 </button>
 
-<button
-  className={`nav-link ${activePage === 'Cabinet comptable' ? 'active' : ''}`}
-  type="button"
-  onClick={() => setActivePage('Cabinet comptable')}
-  aria-current={activePage === 'Cabinet comptable' ? 'page' : undefined}
->
-  <Users size={18} aria-hidden="true" />
-  <span>Cabinet comptable</span>
-</button>
+{activeOrganizationRole !== 'accountant' && (
+  <button
+    className={`nav-link ${activePage === 'Cabinet comptable' ? 'active' : ''}`}
+    type="button"
+    onClick={() => setActivePage('Cabinet comptable')}
+    aria-current={activePage === 'Cabinet comptable' ? 'page' : undefined}
+  >
+    <Users size={18} aria-hidden="true" />
+    <span>Cabinet comptable</span>
+  </button>
+)}
 
 <button
   className={`nav-link ${activePage === 'Aide & Support' ? 'active' : ''}`}
@@ -2102,17 +2311,19 @@ console.error('Erreur Supabase connexion :', error)
         <span>Paramètres</span>
       </button>
 
-      <button
-        type="button"
-        className={`nav-link ${activePage === 'Cabinet comptable' ? 'active' : ''}`}
-        onClick={() => {
-          setActivePage('Cabinet comptable')
-          setIsMobileMenuOpen(false)
-        }}
-      >
-        <Users size={18} />
-        <span>Cabinet comptable</span>
-      </button>
+      {activeOrganizationRole !== 'accountant' && (
+  <button
+    type="button"
+    className={`nav-link ${activePage === 'Cabinet comptable' ? 'active' : ''}`}
+    onClick={() => {
+      setActivePage('Cabinet comptable')
+      setIsMobileMenuOpen(false)
+    }}
+  >
+    <Users size={18} />
+    <span>Cabinet comptable</span>
+  </button>
+)}
 
       <button
         type="button"
@@ -2151,8 +2362,9 @@ console.error('Erreur Supabase connexion :', error)
         </header>
 
         <div className="page-content">
+          
           {activePage === 'Clients' ? (
-            <section className="content-card">
+            <section className="content-card clients-page-card">
               <div className="card-header">
                 <div>
                   <h2>Mes clients</h2>
@@ -2269,7 +2481,7 @@ console.error('Erreur Supabase connexion :', error)
               )}
             </section>
           ) : activePage === 'Factures' ? (
-            <section className="content-card">
+            <section className="content-card invoices-page-card">
               <div className="card-header">
                 <div>
                   <h2>Mes factures</h2>
@@ -2374,7 +2586,7 @@ console.error('Erreur Supabase connexion :', error)
             </section>
             ) : activePage === 'Devis' ? (
  
-  <section className="content-card">
+  <section className="content-card quotes-page-card">
     
 <div className="card-header">
   <div>
@@ -2549,7 +2761,7 @@ console.error('Erreur Supabase connexion :', error)
       </div>
     </div>
 
-    <div className="settings-card">
+   <div className="settings-card company-settings-card">
       
 <h3>Informations légales de l'entreprise</h3>
 
@@ -2701,8 +2913,247 @@ console.error('Erreur Supabase connexion :', error)
       {logoError && <p className="error-message">{logoError}</p>}
       {logoSuccess && <p className="success-message">{logoSuccess}</p>}
     </div>
- 
+ </section>
+) 
+: activePage === 'Gestion des accès' ? (
+  <section className="settings-page">
+    <div className="page-heading">
+      <div>
+        <h2>Gestion des accès</h2>
+        <p>Consulte les membres et leurs rôles dans cette entreprise.</p>
+      </div>
+    </div>
+
+    <div className="settings-card access-management-card">
+
+      {(activeOrganizationRole === 'owner' ||
+        activeOrganizationRole === 'admin') && (
+        <div style={{ marginBottom: 28 }}>
+          <h3>Inviter un membre</h3>
+          <p className="muted-cell">
+            Envoie une invitation par e-mail pour rejoindre cette entreprise.
+          </p>
+
+          <div className="form-grid">
+            <div className="form-group">
+              <label htmlFor="invitation-email">Adresse e-mail</label>
+              <input
+                id="invitation-email"
+                type="email"
+                value={invitationEmail}
+                onChange={(event) => setInvitationEmail(event.target.value)}
+                placeholder="nom@exemple.fr"
+                required
+              />
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="invitation-role">Rôle</label>
+              <select
+                id="invitation-role"
+                value={invitationRole}
+                onChange={(event) =>
+                  setInvitationRole(event.target.value as 'admin' | 'member')
+                }
+              >
+                {activeOrganizationRole === 'owner' && (
+                  <option value="admin">Administrateur</option>
+                )}
+                <option value="member">Membre</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSendOrganizationInvitation}
+            disabled={isSendingInvitation || !invitationEmail.trim()}
+          >
+            {isSendingInvitation
+              ? 'Envoi en cours...'
+              : "Envoyer l'invitation"}
+          </button>
+
+          {invitationMessage && (
+            <p className="success-message">{invitationMessage}</p>
+          )}
+
+          {invitationError && (
+            <p className="error-message">{invitationError}</p>
+          )}
+        </div>
+      )}
+
+      {activeOrganizationRole !== 'owner' &&
+       activeOrganizationRole !== 'admin' ? (
+        <p className="muted-cell">
+          Tu n'as pas les autorisations nécessaires pour consulter les membres.
+        </p>
+      ) : (
+        <>
+          <h3>Membres de l'entreprise</h3>
+
+          {isLoadingMembers ? (
+            <p className="muted-cell">Chargement des membres...</p>
+          ) : membersError ? (
+            <p role="alert" style={{ color: '#b91c1c' }}>
+              {membersError}
+            </p>
+          ) : members.length === 0 ? (
+            <p className="muted-cell">Aucun membre trouvé.</p>
+          ) : (
+            <div style={{ display: 'grid', gap: 12 }}>
+              {members.map((member) => (
+                <div
+  key={member.user_id}
+  className="access-member-card"
+  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    padding: 14,
+                    border: '1px solid #e5e7eb',
+                    borderRadius: 8,
+                  }}
+                >
+                  <div>
+                    <strong>{member.email}</strong>
+                    <p
+  className={`access-role-badge access-role-${member.role}`}
+>
+  {member.role === 'owner'
+    ? 'Propriétaire'
+    : member.role === 'admin'
+      ? 'Administrateur'
+      : 'Membre'}
+</p>
+                  </div>
+
+                  <span className="muted-cell">
+                    {new Date(member.created_at).toLocaleDateString('fr-FR')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ marginTop: 32 }}>
+            <h3>Invitations envoyées</h3>
+            <p className="muted-cell">
+              Consulte les invitations en attente et révoque-les si nécessaire.
+            </p>
+
+            {isLoadingInvitations ? (
+              <p className="muted-cell">Chargement des invitations...</p>
+            ) : invitationsError ? (
+              <p role="alert" style={{ color: '#b91c1c' }}>
+                {invitationsError}
+              </p>
+            ) : invitations.length === 0 &&
+    accountingInvitations.length === 0 &&
+    !isLoadingAccountingInvitations &&
+    !accountingInvitationsError ? (
+              <p className="muted-cell">Aucune invitation en attente.</p>
+            ) : (
+              <div style={{ display: 'grid', gap: 12 }}>
+                {invitations.map((invitation) => (
+                  <div
+  key={invitation.id}
+  className="access-invitation-card"
+  style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                      padding: 12,
+                      border: '1px solid #e5e7eb',
+                      borderRadius: 8,
+                    }}
+                  >
+                    <div>
+                      <strong>{invitation.email}</strong>
+                      <p className="access-invitation-role">
+  {invitation.role === 'admin'
+    ? 'Administrateur'
+    : 'Membre'}
+</p>
+
+<span className={`access-status-badge ${
+  invitation.status === 'expired' ? 'expired' : 'pending'
+}`}>
+  {invitation.status === 'expired'
+    ? 'Expirée'
+    : 'En attente'}
+</span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleRevokeOrganizationInvitation(invitation.id)
+                      }
+                    >
+                      Révoquer
+                    </button>
+                  </div>
+                ))}
+
+{isLoadingAccountingInvitations && (
+  <p className="muted-cell">
+    Chargement des invitations comptables...
+  </p>
+)}
+
+{accountingInvitationsError && (
+  <p className="muted-cell">
+    {accountingInvitationsError}
+  </p>
+)}
+
+{accountingInvitations.map((invitation) => (
+  <div
+  key={`accounting-${invitation.id}`}
+  className="access-invitation-card"
+  style={{
+      display: 'flex',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      gap: 12,
+      flexWrap: 'wrap',
+      padding: 12,
+      border: '1px solid #e5e7eb',
+      borderRadius: 8,
+    }}
+  >
+    <div>
+      <strong>{invitation.email}</strong>
+      <p className="access-invitation-role">
+  Comptable
+</p>
+
+<span className={`access-status-badge ${
+  invitation.status === 'expired' ? 'expired' : 'pending'
+}`}>
+  {invitation.status === 'expired'
+    ? 'Expirée'
+    : 'En attente'}
+</span>
+    </div>
+  </div>
+))}
+
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+    </div>
   </section>
+
+
 ) : activePage === 'Cabinet comptable' ? (
   <section className="settings-page">
     <div className="page-heading">
@@ -2712,7 +3163,20 @@ console.error('Erreur Supabase connexion :', error)
       </div>
     </div>
 
-    <div className="settings-card">
+    <div className="settings-card accounting-settings-card">
+    {activeOrganizationRole === 'accountant' && (
+  <div>
+    <h3>Accès comptable actif</h3>
+    <p className="muted-cell">
+      Tu disposes d'un accès en lecture seule aux documents
+      comptables de cette entreprise.
+    </p>
+    <p className="muted-cell">
+      Pour toute question concernant tes accès,
+      contacte le propriétaire ou l'administrateur de l'entreprise.
+    </p>
+  </div>
+)}
       {activeOrganizationRole !== 'accountant' && (
          <>
       <h3>Inviter un comptable</h3>
@@ -2740,7 +3204,54 @@ console.error('Erreur Supabase connexion :', error)
 {invitationMessage && (
   <p className="muted-cell">{invitationMessage}</p>
 )}
-  </>
+
+{(activeOrganizationRole === 'owner' ||
+  activeOrganizationRole === 'admin') && (
+  <div style={{ display: 'grid', gap: 12, marginTop: 16 }}>
+        {accountants.map((accountant) => (
+          <div
+  className="accounting-member-card"
+  key={accountant.accountant_user_id}
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 12,
+              padding: 14,
+              border: '1px solid #e5e7eb',
+              borderRadius: 8,
+            }}
+          >
+            <div>
+              <strong>{accountant.accountant_email}</strong>
+              <p className="muted-cell" style={{ margin: '4px 0 0' }}>
+                Accès depuis le{' '}
+                {new Date(accountant.joined_at).toLocaleDateString('fr-FR')}
+              </p>
+            </div>
+            <button
+  type="button"
+  className="secondary-button"
+  disabled={isRevokingAccountant !== null}
+  onClick={async () => {
+    const confirmed = window.confirm(
+      `Révoquer l'accès de ${accountant.accountant_email} à cette entreprise ?`
+    )
+
+    if (confirmed) {
+      await revokeAccountant(accountant.accountant_user_id)
+    }
+  }}
+>
+  {isRevokingAccountant === accountant.accountant_user_id
+    ? 'Révocation...'
+    : 'Révoquer l’accès'}
+</button>
+          </div>
+        ))}
+      </div>
+    )}
+    </>
 )}
     </div>
    </section>
@@ -2860,7 +3371,7 @@ console.error('Erreur Supabase connexion :', error)
               {invoiceError && <p role="alert">{invoiceError}</p>}
 
               <section className="stats-grid" aria-label="Indicateurs">
-                <article className="stat-card">
+                <article className="stat-card dashboard-stat-card">
                   <div className="stat-heading">
                     <span>Montant facturé</span>
                     <span className="stat-icon emerald"><Wallet size={18} /></span>
@@ -2869,7 +3380,7 @@ console.error('Erreur Supabase connexion :', error)
                   <p className="stat-foot">Hors brouillons</p>
                 </article>
 
-                <article className="stat-card">
+               <article className="stat-card dashboard-stat-card">
                   <div className="stat-heading">
                     <span>Montant encaissé</span>
                     <span className="stat-icon emerald"><Check size={18} /></span>
@@ -2878,7 +3389,7 @@ console.error('Erreur Supabase connexion :', error)
                   <p className="stat-foot">{dashboardStats.paidCount} facture(s) payée(s)</p>
                 </article>
 
-                <article className="stat-card">
+                <article className="stat-card dashboard-stat-card">
                   <div className="stat-heading">
                     <span>En attente</span>
                     <span className="stat-icon amber"><Clock3 size={18} /></span>
@@ -2887,7 +3398,7 @@ console.error('Erreur Supabase connexion :', error)
                   <p className="stat-foot">{dashboardStats.pendingCount} facture(s) à suivre</p>
                 </article>
 
-                <article className="stat-card">
+                <article className="stat-card dashboard-stat-card">
                   <div className="stat-heading">
                     <span>Clients actifs</span>
                     <span className="stat-icon violet"><Users size={18} /></span>
@@ -2897,64 +3408,41 @@ console.error('Erreur Supabase connexion :', error)
                 </article>
               </section>
 
-              {/* Alerte rouge : factures en retard */}
-              {dashboardStats.overdueCount > 0 && (
-                <section
-                  role="alert"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 16,
-                    flexWrap: 'wrap',
-                    padding: 20,
-                    marginBottom: 24,
-                    background: '#fff1f2',
-                    border: '1px solid #fecdd3',
-                    borderRadius: 14,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                    <span
-                      style={{
-                        display: 'grid',
-                        placeItems: 'center',
-                        width: 44,
-                        height: 44,
-                        flexShrink: 0,
-                        background: '#ffe4e6',
-                        color: '#dc2626',
-                        borderRadius: 12,
-                      }}
-                    >
-                      <AlertCircle size={23} />
-                    </span>
+              
+{/* Alerte rouge : factures en retard */}
+{dashboardStats.overdueCount > 0 && (
+  <section
+    className="dashboard-overdue-alert"
+    role="alert"
+  >
+    <div className="dashboard-overdue-content">
+      <span className="dashboard-overdue-icon">
+        <AlertCircle size={23} />
+      </span>
 
-                    <div>
-                      <strong style={{ color: '#991b1b', fontSize: 16 }}>
-                        Attention : factures en retard
-                      </strong>
-                      <p style={{ margin: '5px 0 0', color: '#7f1d1d', fontSize: 14 }}>
-                        {dashboardStats.overdueCount} facture(s) en retard pour un montant
-                        total de {formatCurrency(dashboardStats.totalOverdue)}.
-                      </p>
-                    </div>
-                  </div>
+      <div>
+        <strong>
+          Attention : factures en retard
+        </strong>
+        <p>
+          {dashboardStats.overdueCount} facture(s) en retard pour un montant
+          total de {formatCurrency(dashboardStats.totalOverdue)}.
+        </p>
+      </div>
+    </div>
 
-                  <button
-                    className="primary-button"
-                    type="button"
-                    style={{ background: '#dc2626', borderColor: '#dc2626' }}
-                    onClick={() => {
-                      setSearch('En retard')
-                      setActivePage('Factures')
-                    }}
-                  >
-                    Voir les factures <ArrowRight size={16} />
-                  </button>
-                </section>
-              )}
-
+    <button
+      className="primary-button"
+      type="button"
+      onClick={() => {
+        setSearch('En retard')
+        setActivePage('Factures')
+      }}
+    >
+      Voir les factures <ArrowRight size={16} />
+    </button>
+  </section>
+)}
               {/* Alerte orange : factures bientôt à échéance */}
               {upcomingStats.count > 0 && (
                 <section
@@ -3069,7 +3557,7 @@ console.error('Erreur Supabase connexion :', error)
                   </p>
                 </article>
 
-                <article className="content-card status-card">
+                <article className="content-card status-card dashboard-status-card">
                   <div className="card-header">
                     <div>
                       <h2>Suivi des factures</h2>
@@ -3209,7 +3697,7 @@ console.error('Erreur Supabase connexion :', error)
                 )}
               </section>
             </>
-          )}
+           )}
 
           <footer className="page-footer">
             <span>© 2026 FacturPro</span>
@@ -3217,7 +3705,7 @@ console.error('Erreur Supabase connexion :', error)
           </footer>
         </div>
       </main>
-
+        
       {/* Fenêtre de création d'entreprise */}
       {isCreateOrganizationOpen && (
         <div className="modal-backdrop" onMouseDown={(event) => {
